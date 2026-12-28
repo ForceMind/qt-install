@@ -203,7 +203,7 @@ def provision(api, name, public, saved):
             except Exception:
                 cleanup_errors.append("初始化策略绑定")
             try:
-                run("DeletePolicy", PolicyId=temp)
+                run("DeletePolicy", PolicyId=[temp])
             except Exception:
                 cleanup_errors.append("初始化策略")
         if cleanup_errors:
