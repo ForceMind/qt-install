@@ -17,6 +17,9 @@ state=/etc/qt-new
 repo=ccr.ccs.tencentyun.com/forcemind/limit-up-sniper-live
 digest=sha256:af4ac94ae1163a5b1fc617811862cba1b750848441646a8db935d93cc0cfd128
 revision=15ad425f06af98a39260889c0757f914ffbf17e3
+archive_sha=eb0ab1c7a8646469ec6a817ac0b95f662be8b1ac9442c719cbec6f5fd22b240a
+install_image="$repo@$digest"
+from_source=0
 fail(){ printf '停止：%s\n' "$*" >&2; exit 1; }
 ask(){ read -r -p "$1" reply </dev/tty || fail '需要交互式控制台'; }
 empty_dir(){ [[ ! -L "$1" ]] && { [[ ! -e "$1" ]] || [[ -d "$1" && -z "$(ls -A "$1")" ]]; }; }
@@ -187,13 +190,13 @@ packages(){
     systemctl daemon-reload
     # Don't serve nginx's default site during package installation.
     systemctl mask --runtime nginx.service
-    trap 'systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true' EXIT
+    trap 'systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true; cleanup_source' EXIT
     apt-get install -y --no-install-recommends ca-certificates curl openssl git docker.io docker-compose-v2 nginx
     if [[ -L /etc/nginx/sites-enabled/default && $(readlink -f /etc/nginx/sites-enabled/default) == /etc/nginx/sites-available/default ]]; then
       unlink /etc/nginx/sites-enabled/default
     fi
     systemctl unmask --runtime nginx.service
-    trap - EXIT
+    trap cleanup_source EXIT
     touch "$state/packages"
   fi
   systemctl enable --now docker
@@ -201,10 +204,71 @@ packages(){
   [[ $(readlink -f "$(docker info -f '{{.DockerRootDir}}')") == "$volume/docker" ]] || fail 'Docker 数据目录不在数据盘'
 }
 
+# The signed ticket is read via stdin, never as a sudo/curl argument.
+source_download(){
+  local ticket
+  export -n ticket
+  IFS= read -r ticket || fail '缺少临时下载授权'
+  [[ ${#ticket} -ge 8 && ${#ticket} -le 2048 && "$ticket" =~ ^[A-Za-z0-9_.-]+$ ]] || fail '临时下载授权格式错误'
+  echo '正在下载固定版本，请勿分享终端内容。'
+  printf 'url = "https://codeload.github.com/ForceMind/limit-up-sniper-live/legacy.tar.gz/%s?token=%s"\n' "$revision" "$ticket" |
+    curl -qfs --proto '=https' --connect-timeout 15 --max-time 180 --max-filesize 12000000 --retry 1 \
+      --output "$stage/release.tgz" --config - || fail '下载失败或链接过期，请检查 GitHub 网络后重新生成命令'
+  unset ticket
+  printf '%s  %s\n' "$archive_sha" "$stage/release.tgz" | sha256sum -c --status - ||
+    fail '源码归档与已验证的 0.1.348 不一致，已停止'
+}
+source_prepare(){
+  stage=$(mktemp -d "$state/build.XXXXXXXX")
+  trap cleanup_source EXIT
+  source_download
+  exec </dev/null
+}
+cleanup_source(){
+  if [[ ${stage:-} == "$state"/build.???????? && -d $stage && ! -L $stage ]]; then
+    rm -rf -- "$stage"
+    stage=
+  fi
+}
+# Resolve only public runtime bases. Never send application data to these mirrors.
+base_image(){
+  local name=$1 sum=$2 registry ref
+  for registry in mirror.ccs.tencentyun.com docker.io; do
+    ref="$registry/library/$name@sha256:$sum"
+    if docker pull --platform linux/amd64 "$ref" >&2 &&
+       [[ $(docker image inspect -f '{{.Architecture}}' "$ref") == amd64 ]]; then
+      printf '%s\n' "$ref"
+      return
+    fi
+  done
+  fail "无法取得原构建的 $name 基础镜像"
+}
+build_local(){
+  local node python prefix="ForceMind-limit-up-sniper-live-$revision" ctx="$stage/context"
+  mkdir "$ctx"
+  ( umask 022
+    tar -xzf "$stage/release.tgz" --no-same-owner --strip-components=1 -C "$ctx" \
+      "$prefix"/{Dockerfile,.dockerignore,README.md,VERSION,tiers.yaml,frontend,backend/app,backend/user_frontend,backend/user_frontend_desktop,backend/pyproject.toml,backend/uv.lock,docker-compose.yml,docker-compose.split.yml,remote-update.sh,qt2.sh,deploy-qt.sh,.env.example}
+  )
+  [[ $(cat "$ctx/VERSION") == 0.1.348 ]] || fail '源码版本错误'
+  if ! docker buildx version >/dev/null 2>&1 && apt-cache show docker-buildx >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker-buildx
+  fi
+  node=$(base_image node fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293)
+  python=$(base_image python 460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d)
+  sed -i -e "s|^FROM node:20-alpine |FROM $node |" -e "s|^FROM python:3.11-slim |FROM $python |" "$ctx/Dockerfile"
+  echo '在本机从已校验的源码构建 QT 0.1.348，不推送镜像。'
+  docker build --pull=false \
+    --label "org.opencontainers.image.revision=$revision" --tag "$install_image" "$ctx"
+  cleanup_source
+  trap - EXIT
+}
 image(){
-  local tag="$repo:qt-main" expected="$repo@$digest"
+  local tag="$repo:qt-main" expected="$install_image"
   cid=
-  if ! docker image inspect "$expected" >/dev/null 2>&1; then
+  if (( from_source )); then
+    build_local
+  elif ! docker image inspect "$expected" >/dev/null 2>&1; then
     if ! docker pull "$tag"; then
       echo '如报 unauthorized，请在此输入腾讯云 TCR 镜像拉取用户名和仓库访问凭据。非鉴权故障可直接回车退出。'
       ask 'TCR 用户名（不要填云账户密码）：'
@@ -218,7 +282,9 @@ image(){
   fi
   [[ $(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$expected") == "$revision" ]] || fail '镜像提交不匹配'
   [[ $(docker image inspect -f '{{.Architecture}}' "$expected") == amd64 ]] || fail '镜像架构不匹配'
-  cid=$(docker create "$expected")
+  install_id=$(docker image inspect -f '{{.Id}}' "$expected")
+  [[ $install_id =~ ^sha256:[a-f0-9]{64}$ ]] || fail '无法读取本地镜像 ID'
+  cid=$(docker create "$install_id")
   trap 'docker rm -v "$cid" >/dev/null 2>&1 || true' EXIT
   docker cp "$cid:/deploy-files/." "$root/"
   docker cp "$cid:/app/tiers.yaml" "$root/tiers.yaml"
@@ -232,8 +298,11 @@ configure(){
     local pass key lic
     pass=$(openssl rand -hex 14)
     key=$(openssl rand -hex 32)
-    read -r -s -p '新机独立必盈 license（可回车留空，勿与旧机争用配额）：' lic </dev/tty
-    echo
+    lic=''
+    if (( ! from_source )); then
+      read -r -s -p '新机独立必盈 license（可回车留空，勿与旧机争用配额）：' lic </dev/tty
+      echo
+    fi
     [[ "$lic" =~ ^[A-Za-z0-9_.:/+=-]*$ ]] || fail 'license 格式不支持，请留空后在界面配置'
     cat > .env.tmp <<ENV
 DATA_PROVIDER=biying
@@ -386,15 +455,21 @@ main(){
     done
     touch "$state/started"
   fi
+  if [[ ${1:-} == --source ]]; then
+    from_source=1
+    install_image="qt-local:$revision"
+    source_prepare
+  fi
   packages
   [[ ! -L "$root" && ! -L "$root/data" ]] || fail '部署目录不能为符号链接'
   install -d -m 700 "$root" "$root/data"
   cd "$root"
   image
   configure
-  QT_IMAGE="$repo@$digest" docker compose up --no-build --pull never -d
+  QT_IMAGE="$install_image" docker compose up --no-build --pull never -d
   local cid
-  cid=$(docker compose ps -q app)
+  cid=$(QT_IMAGE="$install_image" docker compose ps -q app)
+  [[ -n "$cid" && $(docker inspect -f '{{.Image}}' "$cid") == "$install_id" ]] || fail '运行容器与安装镜像不匹配'
   [[ -n "$cid" && $(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid") == "$revision" ]] || fail '运行镜像校验失败'
   [[ $(docker port "$cid" 3018/tcp) == 127.0.0.1:3018 ]] || fail '端口未隔离'
   for _ in {1..90}; do
