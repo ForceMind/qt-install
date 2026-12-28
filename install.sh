@@ -17,9 +17,7 @@ state=/etc/qt-new
 repo=ccr.ccs.tencentyun.com/forcemind/limit-up-sniper-live
 digest=sha256:af4ac94ae1163a5b1fc617811862cba1b750848441646a8db935d93cc0cfd128
 revision=15ad425f06af98a39260889c0757f914ffbf17e3
-archive_sha=eb0ab1c7a8646469ec6a817ac0b95f662be8b1ac9442c719cbec6f5fd22b240a
-install_image="$repo@$digest"
-from_source=0
+export DOCKER_CONFIG="$state/registry"
 fail(){ printf '停止：%s\n' "$*" >&2; exit 1; }
 ask(){ read -r -p "$1" reply </dev/tty || fail '需要交互式控制台'; }
 empty_dir(){ [[ ! -L "$1" ]] && { [[ ! -e "$1" ]] || [[ -d "$1" && -z "$(ls -A "$1")" ]]; }; }
@@ -190,13 +188,13 @@ packages(){
     systemctl daemon-reload
     # Don't serve nginx's default site during package installation.
     systemctl mask --runtime nginx.service
-    trap 'systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true; cleanup_source' EXIT
+    trap 'systemctl unmask --runtime nginx.service >/dev/null 2>&1 || true' EXIT
     apt-get install -y --no-install-recommends ca-certificates curl openssl git docker.io docker-compose-v2 nginx
     if [[ -L /etc/nginx/sites-enabled/default && $(readlink -f /etc/nginx/sites-enabled/default) == /etc/nginx/sites-available/default ]]; then
       unlink /etc/nginx/sites-enabled/default
     fi
     systemctl unmask --runtime nginx.service
-    trap cleanup_source EXIT
+    trap - EXIT
     touch "$state/packages"
   fi
   systemctl enable --now docker
@@ -204,82 +202,56 @@ packages(){
   [[ $(readlink -f "$(docker info -f '{{.DockerRootDir}}')") == "$volume/docker" ]] || fail 'Docker 数据目录不在数据盘'
 }
 
-# The signed ticket is read via stdin, never as a sudo/curl argument.
-source_download(){
-  local ticket
-  export -n ticket
-  IFS= read -r ticket || fail '缺少临时下载授权'
-  [[ ${#ticket} -ge 8 && ${#ticket} -le 2048 && "$ticket" =~ ^[A-Za-z0-9_.-]+$ ]] || fail '临时下载授权格式错误'
-  echo '正在下载固定版本，请勿分享终端内容。'
-  printf 'url = "https://codeload.github.com/ForceMind/limit-up-sniper-live/legacy.tar.gz/%s?token=%s"\n' "$revision" "$ticket" |
-    curl -qfs --proto '=https' --connect-timeout 15 --max-time 180 --max-filesize 12000000 --retry 1 \
-      --output "$stage/release.tgz" --config - || fail '下载失败或链接过期，请检查 GitHub 网络后重新生成命令'
-  unset ticket
-  printf '%s  %s\n' "$archive_sha" "$stage/release.tgz" | sha256sum -c --status - ||
-    fail '源码归档与已验证的 0.1.348 不一致，已停止'
-}
-source_prepare(){
-  stage=$(mktemp -d "$state/build.XXXXXXXX")
-  trap cleanup_source EXIT
-  source_download
-  exec </dev/null
-}
-cleanup_source(){
-  if [[ ${stage:-} == "$state"/build.???????? && -d $stage && ! -L $stage ]]; then
-    rm -rf -- "$stage"
-    stage=
+# Host-only registry identity. The request contains a public key, never a login.
+tcr_enroll(){
+  local key="$state/tcr-pair.pem" pub answer clear login secret
+  export -n secret clear
+  if [[ ! -f $key ]]; then
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$key.tmp" 2>/dev/null
+    mv "$key.tmp" "$key"
   fi
+  pub=$(openssl pkey -in "$key" -pubout -outform DER | openssl base64 -A)
+  echo '首次授权：复制下面整行 QTREQ1 到 Windows 的 QT-Install.cmd，核对指纹后授权。'
+  echo "QTREQ1.$pub"
+  echo "公钥指纹 $(printf '%s' "$pub" | openssl base64 -d -A | sha256sum | cut -c1-16)"
+  ask '粘贴工具返回的 QTLOGIN1 加密授权码（不是密码）：'
+  answer=$reply
+  [[ ${#answer} == 521 && $answer =~ ^QTLOGIN1\.[A-Za-z0-9+/]+$ ]] || fail '授权码格式不符'
+  clear=$(printf '%s' "${answer#QTLOGIN1.}" | openssl base64 -d -A | openssl pkeyutl -decrypt \
+    -inkey "$key" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 2>/dev/null) ||
+    fail '授权码与此主机不匹配'
+  login=${clear%%:*}
+  secret=${clear#*:}
+  unset clear
+  [[ $login =~ ^[0-9]{5,20}$ && $secret =~ ^[A-Za-z0-9!@_]{16}$ ]] || fail '授权载荷无效'
+  printf '%s\n' "$secret" | docker login ccr.ccs.tencentyun.com --username "$login" --password-stdin ||
+    fail '登录失败。请确认子用户初始化结果，权限传播后用同一授权码重试'
+  unset secret
+  if [[ -f $DOCKER_CONFIG/config.json ]]; then chmod 600 "$DOCKER_CONFIG/config.json"; fi
 }
-# Resolve only public runtime bases. Never send application data to these mirrors.
-base_image(){
-  local name=$1 sum=$2 registry ref
-  for registry in mirror.ccs.tencentyun.com docker.io; do
-    ref="$registry/library/$name@sha256:$sum"
-    if docker pull --platform linux/amd64 "$ref" >&2 &&
-       [[ $(docker image inspect -f '{{.Architecture}}' "$ref") == amd64 ]]; then
-      printf '%s\n' "$ref"
-      return
-    fi
-  done
-  fail "无法取得原构建的 $name 基础镜像"
-}
-build_local(){
-  local node python prefix="ForceMind-limit-up-sniper-live-$revision" ctx="$stage/context"
-  mkdir "$ctx"
-  ( umask 022
-    tar -xzf "$stage/release.tgz" --no-same-owner --strip-components=1 -C "$ctx" \
-      "$prefix"/{Dockerfile,.dockerignore,README.md,VERSION,tiers.yaml,frontend,backend/app,backend/user_frontend,backend/user_frontend_desktop,backend/pyproject.toml,backend/uv.lock,docker-compose.yml,docker-compose.split.yml,remote-update.sh,qt2.sh,deploy-qt.sh,.env.example}
-  )
-  [[ $(cat "$ctx/VERSION") == 0.1.348 ]] || fail '源码版本错误'
-  if ! docker buildx version >/dev/null 2>&1 && apt-cache show docker-buildx >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker-buildx
-  fi
-  node=$(base_image node fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293)
-  python=$(base_image python 460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d)
-  sed -i -e "s|^FROM node:20-alpine |FROM $node |" -e "s|^FROM python:3.11-slim |FROM $python |" "$ctx/Dockerfile"
-  echo '在本机从已校验的源码构建 QT 0.1.348，不推送镜像。'
-  docker build --pull=false \
-    --label "org.opencontainers.image.revision=$revision" --tag "$install_image" "$ctx"
-  cleanup_source
-  trap - EXIT
+pull_registered(){
+  # Match the clean root environment used by qt-new-update.service.
+  env -i HOME=/root PATH="$PATH" DOCKER_CONFIG="$DOCKER_CONFIG" \
+    docker pull "$repo:qt-main" </dev/null
 }
 image(){
-  local tag="$repo:qt-main" expected="$install_image"
-  cid=
-  if (( from_source )); then
-    build_local
-  elif ! docker image inspect "$expected" >/dev/null 2>&1; then
-    if ! docker pull "$tag"; then
-      echo '如报 unauthorized，请在此输入腾讯云 TCR 镜像拉取用户名和仓库访问凭据。非鉴权故障可直接回车退出。'
-      ask 'TCR 用户名（不要填云账户密码）：'
-      [[ -n "$reply" ]] || fail '未拉取镜像'
-      docker login ccr.ccs.tencentyun.com --username "$reply" </dev/tty
-      docker pull "$tag"
-    fi
-    if ! docker image inspect "$expected" >/dev/null 2>&1; then
-      docker pull "$expected" || fail '无法验证首装镜像，请确认 0.1.348 仍可拉取'
-    fi
+  local expected="$repo@$digest"
+  install_image=$expected
+  install -d -m 700 "$DOCKER_CONFIG"
+  if [[ ! -s "$DOCKER_CONFIG/config.json" ]]; then
+    [[ ! -f $state/tcr-ready ]] || fail '原镜像登录文件缺失，停止'
+    tcr_enroll
   fi
+  if ! pull_registered; then
+    if [[ -e $state/tcr-ready ]]; then
+      fail '已授权的镜像拉取失败，请检查网络和账号权限，原登录未更改'
+    fi
+    fail '无交互拉取失败，停止部署。请核对网络和权限，重试会复用本机登录。'
+  fi
+  touch "$state/tcr-ready"
+  if [[ -f $state/tcr-pair.pem ]]; then unlink "$state/tcr-pair.pem"; fi
+  docker image inspect "$expected" >/dev/null 2>&1 ||
+    docker pull "$expected" || fail '无法取得固定正式镜像，停止部署'
   [[ $(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$expected") == "$revision" ]] || fail '镜像提交不匹配'
   [[ $(docker image inspect -f '{{.Architecture}}' "$expected") == amd64 ]] || fail '镜像架构不匹配'
   install_id=$(docker image inspect -f '{{.Id}}' "$expected")
@@ -299,10 +271,6 @@ configure(){
     pass=$(openssl rand -hex 14)
     key=$(openssl rand -hex 32)
     lic=''
-    if (( ! from_source )); then
-      read -r -s -p '新机独立必盈 license（可回车留空，勿与旧机争用配额）：' lic </dev/tty
-      echo
-    fi
     [[ "$lic" =~ ^[A-Za-z0-9_.:/+=-]*$ ]] || fail 'license 格式不支持，请留空后在界面配置'
     cat > .env.tmp <<ENV
 DATA_PROVIDER=biying
@@ -326,6 +294,7 @@ ENV
   cat >docker-compose.override.yml <<'YML'
 services:
   app:
+    build: !reset null
     mem_limit: 6g
 YML
   if [[ ! -s $state/server.crt ]]; then
@@ -399,7 +368,9 @@ ConditionPathExists=$root/data/.remote-update-trigger
 [Service]
 Type=oneshot
 WorkingDirectory=$root
+User=root
 Environment=HOME=/root
+Environment=DOCKER_CONFIG=$DOCKER_CONFIG
 ExecStart=/bin/bash $root/remote-update.sh
 TimeoutStartSec=30min
 SERVICE
@@ -427,6 +398,7 @@ pair(){
   printf '%s.%s.%s\n' "$ip" "$pin" "$key"
 }
 main(){
+  [[ $# == 0 || ( $# == 1 && ${1:-} == pair ) ]] || fail '只支持正式镜像，请使用当前安装命令'
   check_base
   choose_volume
   [[ -t 1 ]] || fail '必须通过私密控制台交互安装'
@@ -455,17 +427,19 @@ main(){
     done
     touch "$state/started"
   fi
-  if [[ ${1:-} == --source ]]; then
-    from_source=1
-    install_image="qt-local:$revision"
-    source_prepare
-  fi
   packages
   [[ ! -L "$root" && ! -L "$root/data" ]] || fail '部署目录不能为符号链接'
   install -d -m 700 "$root" "$root/data"
   cd "$root"
   image
   configure
+  # No source checkout or build fallback on this host, even during future updates.
+  docker compose config --format json | python3 -c '
+import json,sys
+app = json.load(sys.stdin)["services"]["app"]
+if app.get("build") is not None or app.get("image") != sys.argv[1]:
+    sys.exit("拒绝启动：Compose 不是纯正式镜像模式")
+' "$repo:qt-main"
   QT_IMAGE="$install_image" docker compose up --no-build --pull never -d
   local cid
   cid=$(QT_IMAGE="$install_image" docker compose ps -q app)
